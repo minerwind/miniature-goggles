@@ -1,0 +1,1157 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Astra 3D Particle Spiral</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#000}
+  body{overscroll-behavior:none;touch-action:none}
+  #astra{position:fixed;inset:0;width:100%;height:100%;display:block;background:#000;cursor:grab}
+  #astra.dragging{cursor:grabbing}
+  .grain{position:fixed;inset:-50%;pointer-events:none;opacity:.024;mix-blend-mode:screen;
+    background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.55'/%3E%3C/svg%3E");transform:rotate(8deg)}
+</style>
+</head>
+<body>
+<canvas id="astra" aria-hidden="true"></canvas>
+<div class="grain" aria-hidden="true"></div>
+<script>
+(() => {
+'use strict';
+
+const canvas=document.getElementById('astra');
+const gl=canvas.getContext('webgl2',{alpha:false,antialias:true,depth:true,premultipliedAlpha:false,powerPreference:'high-performance'});
+if(!gl){ document.body.innerHTML='<div style="color:white;padding:24px;font-family:sans-serif">WebGL2가 필요한 데모입니다.</div>'; return; }
+
+const CONFIG={
+  rotation:-0.105,
+  centerX:0.505,
+  centerY:0.505,
+  desktopScale:1.03,
+  mobileScale:1.14,
+  // 공식 Astra 포스터는 검은 여백이 많고, 밝은 경로에 입자가 집중되어 있다.
+  densityDesktop:0.74,
+  densityMobile:0.66,
+  maxParticlesDesktop:5200,
+  maxParticlesMobile:3100,
+  minParticles:2200,
+  maxDpr:1.7,
+
+  // 3D only: 정면에서는 첫 코드 모습이 유지되고, 드래그할 때 깊이가 드러난다.
+  worldScale:6.35,
+  cameraZ:8.0,
+  focal:2.25,
+  // 정면에서는 얇아 보이지만 회전하면 앞뒤 층이 드러나는 깊이 분포
+  // z축에서 봤을 때 선이 더 얇게 보이도록 두께를 한 단계 더 줄임
+  depthRibbon:0.46,
+  depthSpiral:0.60,
+  depthCore:0.32,
+  depthDust:0.82,
+  depthHalo:2.05,
+  dragRotateX:0.0042,
+  dragRotateY:0.0050,
+  inertia:.925,
+  idleYawSpeed:0.0,
+  hoverTilt:0.055,
+  // pitch/yaw 모두 제한 없이 360도 이상 연속 회전 가능
+
+  // Astra-like spring flow: 최근 커서 경로를 따라 별이 살짝 딸려갔다가 복귀한다.
+  hoverInteractionRadius:185, // CSS px
+  hoverPush:0.0048,          // 중심 밀어내기는 더 약하게
+  hoverCurl:0.0036,           // 휘어짐도 과하지 않게
+  hoverTrail:0.36,            // 따라오는 힘은 유지하되 더 부드럽게
+  hoverGlow:0.12,             // 반응 중 밝기 변화는 미묘하게
+  trailLife:0.82,             // 복귀 시간을 약간 늘려 부드럽게
+  trailSamples:12,            // GLSL 상수와 동일해야 함
+
+  // 6자 외곽과 중앙 나선 모두 바깥 -> 중심 방향으로만 흐름
+  flowRibbonAmp:0.115,
+  flowSpiralAmp:0.135,
+  flowCoreAmp:0.060,
+  flowDustAmp:0.030,
+};
+
+const COLORS=[
+  [255,255,255], // 0 white
+  [214,230,244], // 1 cool silver
+  [84,182,255],  // 2 vivid sky blue
+  [56,118,224],  // 3 deep blue
+  [255,191,82],  // 4 warm gold
+  [255,222,112], // 5 warm yellow
+  [191,126,246], // 6 vivid violet
+  [76,222,205],  // 7 vivid teal
+].map(c=>c.map(v=>v/255));
+
+// 흰색 중심은 유지하되, 눈에 띄는 색 포인트가 더 잘 읽히도록 채색 별 비중을 소폭 올린다.
+const COLOR_WEIGHT=[34,16,14,8,11,8,6,3];
+
+let seed=0x6A57A;
+function rnd(){ seed|=0; seed=(seed+0x6D2B79F5)|0; let t=seed; t=Math.imul(t^(t>>>15),1|t); t^=t+Math.imul(t^(t>>>7),61|t); return ((t^(t>>>14))>>>0)/4294967296; }
+const rand=(a=0,b=1)=>a+rnd()*(b-a);
+function gauss(){ let u=0,v=0; while(!u)u=rnd(); while(!v)v=rnd(); return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v); }
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const smoothstep=(a,b,x)=>{x=clamp((x-a)/(b-a),0,1);return x*x*(3-2*x)};
+const TAU=Math.PI*2;
+function wrapAngle(a){
+  return ((a+Math.PI)%TAU+TAU)%TAU-Math.PI;
+}
+function chooseColor(){ let total=COLOR_WEIGHT.reduce((a,b)=>a+b,0), r=rnd()*total; for(let i=0;i<COLOR_WEIGHT.length;i++){r-=COLOR_WEIGHT[i]; if(r<=0)return i;} return 0; }
+
+function bezier(p0,p1,p2,p3,t){ const u=1-t,tt=t*t,uu=u*u,uuu=uu*u,ttt=tt*t; return {x:uuu*p0[0]+3*uu*t*p1[0]+3*u*tt*p2[0]+ttt*p3[0],y:uuu*p0[1]+3*uu*t*p1[1]+3*u*tt*p2[1]+ttt*p3[1]}; }
+function bezierTangent(p0,p1,p2,p3,t){ const u=1-t; const x=3*u*u*(p1[0]-p0[0])+6*u*t*(p2[0]-p1[0])+3*t*t*(p3[0]-p2[0]); const y=3*u*u*(p1[1]-p0[1])+6*u*t*(p2[1]-p1[1])+3*t*t*(p3[1]-p2[1]); const l=Math.hypot(x,y)||1; return{x:x/l,y:y/l}; }
+
+// 첫 번째 코드에서 사용한 바로 그 6자형 유선
+const CURVE=[
+  [[ .335,-.438],[ .080,-.512],[-.245,-.405],[-.338,-.128]],
+  [[-.338,-.128],[-.458, .220],[-.280, .506],[ .055, .520]],
+  [[ .055, .520],[ .355, .535],[ .472, .285],[ .357, .050]],
+  [[ .357, .050],[ .255,-.170],[-.068,-.220],[-.257,-.055]],
+  [[-.257,-.055],[-.405, .075],[-.306, .310],[-.095, .330]],
+  [[-.095, .330],[ .110, .355],[ .240, .214],[ .183, .078]],
+  [[ .183, .078],[ .132,-.042],[-.020,-.075],[-.100, .012]],
+  [[-.100, .012],[-.165, .086],[-.103, .170],[-.020, .154]],
+  [[-.020, .154],[ .044, .140],[ .067, .080],[ .040, .045]],
+];
+const CURVE_CUM=[];
+(function(){let total=0;CURVE_CUM.push(0);for(let s=0;s<CURVE.length;s++){let prev=bezier(...CURVE[s],0),len=0;for(let i=1;i<=28;i++){const p=bezier(...CURVE[s],i/28);len+=Math.hypot(p.x-prev.x,p.y-prev.y);prev=p;}total+=len;CURVE_CUM.push(total);}for(let i=0;i<CURVE_CUM.length;i++)CURVE_CUM[i]/=total;})();
+function pointOnCurve(u){u=clamp(u,0,.999999);let seg=0;while(seg<CURVE.length-1&&u>=CURVE_CUM[seg+1])seg++;const start=CURVE_CUM[seg],end=CURVE_CUM[seg+1],t=(u-start)/(end-start);const p=bezier(...CURVE[seg],t),tan=bezierTangent(...CURVE[seg],t);return{x:p.x,y:p.y,tx:tan.x,ty:tan.y,u};}
+function rotate2D(x,y,a){const c=Math.cos(a),s=Math.sin(a);return{x:x*c-y*s,y:x*s+y*c};}
+
+let W=1,H=1,DPR=1,mobile=false;
+let count=0;
+let pos,color,size,alpha,seedAttr,hot,flowAttr;
+let vao=null, buffers=[];
+let bgVao=null, bgBuffers=[], bgCount=0;
+
+function push(arr,x,y,z,c,sz,a,sd,h,fx=0,fy=0,fz=0,fp=0){ arr.p.push(x,y,z); arr.c.push(c[0],c[1],c[2]); arr.s.push(sz); arr.a.push(a); arr.sd.push(sd); arr.h.push(h); arr.f.push(fx,fy,fz,fp); }
+function toWorld(x,y,z){ const r=rotate2D(x,y,CONFIG.rotation); return [r.x*CONFIG.worldScale,-r.y*CONFIG.worldScale,z]; }
+function toWorldFlow(dx,dy,dz,amp){ const r=rotate2D(dx,dy,CONFIG.rotation); let x=r.x*CONFIG.worldScale, y=-r.y*CONFIG.worldScale, z=dz; const l=Math.hypot(x,y,z)||1; return [x/l*amp,y/l*amp,z/l*amp]; }
+
+function generateParticles(){
+  seed=0x6A57A;
+
+  const area=(W*H)/1_000_000;
+  const target=Math.round(clamp(
+    (4100+area*1280)*(mobile?CONFIG.densityMobile:CONFIG.densityDesktop),
+    CONFIG.minParticles,
+    mobile?CONFIG.maxParticlesMobile:CONFIG.maxParticlesDesktop
+  ));
+
+  // 공식 이미지에 보이는 체감 비율:
+  // 대부분은 주 6자 궤도/안쪽 나선에 있고, 화면 전체의 랜덤 배경별은 매우 적다.
+  const ribbonN=Math.floor(target*.635);
+  const spiralN=Math.floor(target*.180);
+  const coreN=Math.floor(target*.080);
+  const dustN=Math.floor(target*.080);
+  const haloN=target-ribbonN-spiralN-coreN-dustN;
+
+  const A={p:[],c:[],s:[],a:[],sd:[],h:[],f:[]};
+
+  function sampleRibbonU(){
+    const pick=rnd();
+    // 상단/왼쪽 외곽, 큰 하단 고리, 내부 회전부에 서로 다른 밀도
+    if(pick<.36) return clamp(Math.pow(rnd(),.79)*.34,0,.9999);
+    if(pick<.76) return clamp(.24+Math.pow(rnd(),.94)*.43,0,.9999);
+    return clamp(.64+Math.pow(rnd(),.80)*.36,0,.9999);
+  }
+
+  // 균일 난수 대신 여러 개의 작은 군집 중심을 만들고 별이 그 주변에 모이게 한다.
+  // 결과적으로 '별-별-별 / 검은 간격 / 별-별' 리듬이 생긴다.
+  const ribbonClusters=[];
+  for(let i=0;i<118;i++){
+    ribbonClusters.push({
+      u:sampleRibbonU(),
+      spread:rand(.0022,.0105),
+      strength:rand(.55,1.25)
+    });
+  }
+
+  const filamentOffsets=[-1.75,-.82,0,.78,1.68];
+
+  for(let i=0;i<ribbonN;i++){
+    const cl=ribbonClusters[Math.floor(rnd()*ribbonClusters.length)];
+    let u=cl.u+gauss()*cl.spread;
+    if(rnd()<.16) u=sampleRibbonU(); // 군집 밖의 연결 별
+    u=clamp(u,0,.9999);
+
+    const p=pointOnCurve(u);
+    const nx=-p.ty, ny=p.tx;
+
+    // 외곽보다 하단/내부에서 여러 얇은 실선이 조금 더 벌어진다.
+    const loopBias=Math.pow(Math.sin(Math.PI*clamp(u/.82,0,1)),2);
+    const strand=filamentOffsets[Math.floor(rnd()*filamentOffsets.length)];
+    const strandSpacing=.0065+.0068*loopBias;
+    const fineJitter=.0016+.0015*loopBias;
+
+    let side=strand*strandSpacing+gauss()*fineJitter;
+    let along=gauss()*.0026;
+
+    // 일부 별만 필라멘트에서 살짝 튀어나온다. 넓은 흰 띠가 되지 않게 확률을 낮춤.
+    if(rnd()<.075) side+=gauss()*rand(.008,.026);
+
+    let x=p.x+nx*side+p.tx*along;
+    let y=p.y+ny*side+p.ty*along;
+
+    // 3D 두께 역시 화면상의 가로 폭보다 훨씬 얕고 불균일하게.
+    const z=
+      // 6자 궤도 전체가 앞뒤로 천천히 말려 있다.
+      Math.sin(u*Math.PI*1.92-.35)*.17+
+      Math.sin(u*Math.PI*4.0+.55)*.04+
+      // 필라멘트는 아주 얇은 층으로만 갈라진다.
+      strand*.034+
+      // 안쪽 루프는 살짝 안으로 말린 funnel 느낌
+      (-0.072*loopBias)+
+      // 랜덤 두께는 더 줄여 옆에서 봤을 때 선이 가늘게 보이게
+      gauss()*CONFIG.depthRibbon*(.030+.038*loopBias);
+
+    // 대부분은 작고 흐린 점, 중간 별은 일부, 매우 큰 별은 극소수.
+    let sz, a;
+    const sizePick=rnd();
+    // 큰 별은 공식 이미지처럼 거의 백색, 작은 별에서 색 변주가 더 보인다.
+    const ci=sizePick>.94 ? (rnd()<.68?0:(rnd()<.78?1:chooseColor())) : chooseColor();
+    const c=COLORS[ci];
+    if(sizePick<.82){
+      sz=rand(.42,1.02);
+      a=rand(.20,.62);
+    }else if(sizePick<.975){
+      sz=rand(1.00,1.62);
+      a=rand(.40,.80);
+    }else{
+      sz=rand(1.62,2.34);
+      a=rand(.62,.94);
+    }
+
+    // 십자 플레어는 기존 4%대에서 약 0.6%대로 대폭 축소.
+    const h=rnd()<.006?1:0;
+    const w=toWorld(x,y,z);
+    const fv=toWorldFlow(p.tx,p.ty,Math.sin(u*Math.PI*2.0)*.06,CONFIG.flowRibbonAmp*(.88+.30*loopBias));
+    push(A,w[0],w[1],w[2],c,sz,a,rnd(),h,fv[0],fv[1],fv[2],u);
+  }
+
+  // 중앙 나선도 하나의 두꺼운 띠가 아니라 4개의 얇은 필라멘트 + 군집 간격으로 구성.
+  const spiralClusters=[];
+  for(let i=0;i<72;i++){
+    spiralClusters.push({
+      t:Math.pow(rnd(),.82),
+      spread:rand(.0025,.012)
+    });
+  }
+  const spiralOffsets=[-1.35,-.42,.48,1.34];
+
+  for(let i=0;i<spiralN;i++){
+    const cl=spiralClusters[Math.floor(rnd()*spiralClusters.length)];
+    let t=cl.t+gauss()*cl.spread;
+    if(rnd()<.19) t=Math.pow(rnd(),.82);
+    t=clamp(t,0,1);
+
+    const ang=-.35+t*Math.PI*4.65;
+    const r=.016+.205*Math.pow(t,.94);
+
+    const strand=spiralOffsets[Math.floor(rnd()*spiralOffsets.length)];
+    const radialOffset=strand*(.0022+.0042*t)+gauss()*(.0014+.0016*t);
+
+    const x=-.025+Math.cos(ang)*(r+radialOffset)+gauss()*.0018;
+    const y=.105+Math.sin(ang)*(r+radialOffset)*.80+gauss()*.0018;
+
+    const z=
+      // 바깥에서 안쪽으로 들어가며 살짝 뒤로 감기는 shallow funnel
+      (0.16 - t*0.32)+
+      Math.sin(ang*.92)*.11+
+      Math.sin(ang*1.65+.45)*.035+
+      // 얇은 나선 가닥 분리
+      strand*.040+
+      // 랜덤은 더욱 억제
+      gauss()*CONFIG.depthSpiral*.050;
+
+    const sizePick=rnd();
+    const ci=sizePick>.94 ? (rnd()<.70?0:(rnd()<.80?1:chooseColor())) : chooseColor(), c=COLORS[ci];
+    const sz=sizePick<.86?rand(.42,.96):sizePick<.988?rand(.98,1.55):rand(1.58,2.18);
+    const a=sizePick<.86?rand(.20,.64):rand(.44,.86);
+    const h=rnd()<.008?1:0;
+
+    // 이 나선은 t가 커질수록 반지름이 커지므로, 안쪽 흐름은 -dP/dt 방향이다.
+    const dAng=Math.PI*4.65;
+    const dr=.205*.94*Math.pow(Math.max(t,.0001),-.06);
+    const rr=r+radialOffset;
+    const flowDX= Math.sin(ang)*dAng*rr - Math.cos(ang)*dr;
+    const flowDY=-.80*(Math.cos(ang)*dAng*rr + Math.sin(ang)*dr);
+    const w=toWorld(x,y,z);
+    const fv=toWorldFlow(flowDX,flowDY,-Math.sin(ang*.72)*.08,CONFIG.flowSpiralAmp*(.76+.34*t));
+    push(A,w[0],w[1],w[2],c,sz,a,rnd(),h,fv[0],fv[1],fv[2],t);
+  }
+
+  // 중심핵: 완전히 하얀 덩어리가 되지 않도록 수와 밝기를 제한하고 미세한 구멍을 둔다.
+  for(let i=0;i<coreN;i++){
+    const r=Math.pow(rnd(),1.65);
+    const a0=rand(0,Math.PI*2);
+    const x=-.030+Math.cos(a0)*r*.118+gauss()*.0065;
+    const y=.112+Math.sin(a0)*r*.080+gauss()*.0055;
+
+    // 중앙 8% 정도는 일부러 비워 점광원들이 뭉친 느낌을 유지한다.
+    if(rnd()<.08 && r<.38){ i--; continue; }
+
+    const z=
+      // 핵은 더 컴팩트하고 얇게
+      (-0.09*(1.0-r))+
+      gauss()*CONFIG.depthCore*(.11+.07*r)+
+      Math.sin(a0*2.0)*r*.032;
+    const corePick=rnd();
+    const ci=corePick<.66?0:corePick<.88?1:corePick<.96?3:5;
+    const c=COLORS[ci];
+
+    const sizePick=rnd();
+    const sz=sizePick<.84?rand(.44,1.02):sizePick<.985?rand(1.04,1.62):rand(1.66,2.28);
+    const a=sizePick<.84?rand(.24,.66):rand(.52,.90);
+    const h=rnd()<.010?1:0;
+
+    // 중심핵은 회전만 하지 않고 실제 중심점(-.030,.112) 쪽으로 수렴한다.
+    const flowDX=-Math.cos(a0);
+    const flowDY=-Math.sin(a0)*.80;
+    const w=toWorld(x,y,z);
+    const fv=toWorldFlow(flowDX,flowDY,-z*.12,CONFIG.flowCoreAmp*(.72+.28*r));
+    push(A,w[0],w[1],w[2],c,sz,a,rnd(),h,fv[0],fv[1],fv[2],r);
+  }
+
+  // 주 궤도 주변의 느슨한 먼지층. 숫자를 줄이고 훨씬 희미하게.
+  for(let i=0;i<dustN;i++){
+    const u=sampleRibbonU();
+    const p=pointOnCurve(u);
+    const spread=.018+Math.pow(rnd(),1.65)*.095;
+    const a0=rand(0,Math.PI*2);
+
+    const x=p.x+Math.cos(a0)*spread*rand(.42,1.0);
+    const y=p.y+Math.sin(a0)*spread*.65;
+    const z=
+      // 주 궤도 주변의 얕은 전후층
+      Math.sin(u*Math.PI*1.92-.35)*.11+
+      gauss()*CONFIG.depthDust*.13+
+      Math.cos(a0)*spread*.16;
+
+    const c=COLORS[chooseColor()];
+    const a=rand(.040,.22);
+    const sz=rand(.28,.72);
+    const h=rnd()<.0015?1:0;
+
+    const w=toWorld(x,y,z);
+    const fv=toWorldFlow(p.tx,p.ty,0,CONFIG.flowDustAmp*(.8+.2*rnd()));
+    push(A,w[0],w[1],w[2],c,sz,a,rnd(),h,fv[0],fv[1],fv[2],u);
+  }
+
+  // 배경 일반별: 공식 포스터에서는 화면 전체 랜덤 별보다 6 주변의 암흑 여백이 더 지배적이다.
+  // 따라서 전체 입자의 약 2.5%만 사용하고 최소 간격도 더 넓게 느껴지게 바깥쪽에 집중한다.
+  for(let i=0;i<haloN;i++){
+    const a0=rand(0,Math.PI*2);
+    const r=.48+Math.pow(rnd(),.62)*.58;
+    const x=Math.cos(a0)*r*1.40+gauss()*.035;
+    const y=Math.sin(a0)*r*.76+gauss()*.035;
+    const z=
+      gauss()*CONFIG.depthHalo*.24+
+      Math.sin(a0*2.0)*.07;
+
+    const ci=rnd()<.76?0:(rnd()<.78?1:chooseColor());
+    const c=COLORS[ci];
+    const a=rand(.024,.115);
+    const sz=rand(.25,.62);
+    const h=rnd()<.001?1:0;
+
+    const w=toWorld(x,y,z);
+    push(A,w[0],w[1],w[2],c,sz,a,rnd(),h,0,0,0,0);
+  }
+
+  // 공식 포스터에서 눈에 띄는 소수의 큰 십자형 별을 랜덤에만 맡기지 않고
+  // 주 궤도상의 몇 지점에 고정해 전체 인상이 매 실행마다 흔들리지 않게 한다.
+  const beacons=[
+    {u:.055, size:2.55, alpha:.96},
+    {u:.205, size:2.42, alpha:.94},
+    {u:.455, size:2.70, alpha:.98},
+    {u:.735, size:2.24, alpha:.90}
+  ];
+  for(const b of beacons){
+    const p=pointOnCurve(b.u);
+    const z=
+      Math.sin(b.u*Math.PI*1.92-.35)*.17+
+      Math.sin(b.u*Math.PI*4.0+.55)*.04+
+      gauss()*.026;
+    const w=toWorld(p.x,p.y,z);
+    const fv=toWorldFlow(p.tx,p.ty,Math.sin(b.u*Math.PI*2.0)*.04,CONFIG.flowRibbonAmp*1.06);
+    push(A,w[0],w[1],w[2],COLORS[0],b.size,b.alpha,rnd(),1,fv[0],fv[1],fv[2],b.u);
+  }
+
+  pos=new Float32Array(A.p);
+  color=new Float32Array(A.c);
+  size=new Float32Array(A.s);
+  alpha=new Float32Array(A.a);
+  seedAttr=new Float32Array(A.sd);
+  hot=new Float32Array(A.h);
+  flowAttr=new Float32Array(A.f);
+  count=A.s.length;
+  uploadGeometry();
+}
+
+function shader(type,src){
+  const s=gl.createShader(type);
+  gl.shaderSource(s,src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const vs=shader(gl.VERTEX_SHADER,`#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aColor;
+layout(location=2) in float aSize;
+layout(location=3) in float aAlpha;
+layout(location=4) in float aSeed;
+layout(location=5) in float aHot;
+layout(location=6) in vec4 aFlow;
+
+uniform vec2 uResolution;
+uniform float uDpr;
+uniform float uTime;
+uniform float uYaw;
+uniform float uPitch;
+uniform vec2 uPointer;
+uniform vec2 uPointerVelocity;
+uniform float uPointerActive;
+uniform float uHoverRadius;
+uniform float uHoverPush;
+uniform float uHoverCurl;
+uniform float uHoverTrail;
+uniform int uTrailCount;
+uniform vec4 uTrailPosAge[12];
+uniform vec2 uTrailVelocity[12];
+uniform float uTrailLife;
+uniform float uCameraZ;
+uniform float uFocal;
+uniform float uSpriteScale;
+
+out vec3 vColor;
+out float vAlpha;
+out float vSeed;
+out float vHot;
+out float vHover;
+out float vFlowFade;
+
+mat3 rotX(float a){
+  float c=cos(a),s=sin(a);
+  return mat3(1.,0.,0.,0.,c,-s,0.,s,c);
+}
+mat3 rotY(float a){
+  float c=cos(a),s=sin(a);
+  return mat3(c,0.,s,0.,1.,0.,-s,0.,c);
+}
+
+void main(){
+  vec3 p=aPos;
+
+  float breathe=sin(uTime*(.24+fract(aSeed*7.3)*.20)+aSeed*31.0)*.012;
+  p.xy += normalize(p.xy+vec2(.0001))*breathe*(.2+abs(p.z)*.15);
+
+  // 6자/나선의 모든 입자는 오직 '안쪽' 방향으로만 이동한다.
+  // 이전 sin() 방식은 음수 구간 때문에 역방향 이동이 생겼다.
+  // 이제 0 -> 1로만 증가하는 cycle을 쓰고, 끝에서 투명해진 뒤
+  // 원래 위치로 리셋해 바깥으로 되감기는 움직임이 눈에 보이지 않게 한다.
+  float flowMask=step(.000001,dot(aFlow.xyz,aFlow.xyz));
+  float flowSpeed=(.105+.045*fract(aSeed*17.731))*1.50;
+  float flowCycle=fract(uTime*flowSpeed+fract(aSeed*13.371));
+  float flowTravel=flowCycle*flowCycle*(3.0-2.0*flowCycle);
+  float flowFadeIn=smoothstep(.025,.16,flowCycle);
+  float flowFadeOut=1.0-smoothstep(.76,.965,flowCycle);
+  float flowFade=flowFadeIn*flowFadeOut;
+  p += aFlow.xyz*flowTravel*flowMask;
+  vFlowFade=mix(1.0,flowFade,flowMask);
+
+  p=rotY(uYaw)*rotX(uPitch)*p;
+
+  p.x += uPointer.x*(.021+abs(p.z)*.012);
+  p.y += uPointer.y*(.017+abs(p.z)*.010);
+
+  float viewZ=max(.8,uCameraZ-p.z);
+  float aspect=uResolution.x/uResolution.y;
+  vec2 ndc=vec2((p.x*uFocal)/(viewZ*aspect),(p.y*uFocal)/viewZ);
+
+  // spring-flow hover field
+  vec2 currentDiffPx=(ndc-uPointer)*vec2(uResolution.x*.5,uResolution.y*.5);
+  float currentDist=length(currentDiffPx);
+  float currentHover=(1.0-smoothstep(0.0,uHoverRadius,currentDist))*uPointerActive;
+  currentHover=currentHover*currentHover*(3.0-2.0*currentHover);
+
+  vec2 weightedVelNdc=vec2(0.0);
+  vec2 weightedCurl=vec2(0.0);
+  float memoryWeight=0.0;
+  float strongest=0.0;
+
+  for(int i=0;i<12;i++){
+    if(i>=uTrailCount) break;
+
+    vec4 tr=uTrailPosAge[i];
+    float age=tr.z;
+    float life=clamp(1.0-age/max(uTrailLife,.001),0.0,1.0);
+    float decay=life*life*(3.0-2.0*life);
+    decay*=decay;
+
+    vec2 dpx=(ndc-tr.xy)*vec2(uResolution.x*.5,uResolution.y*.5);
+    float dist=length(dpx);
+    float local=1.0-smoothstep(0.0,uHoverRadius,dist);
+    local=local*local*(3.0-2.0*local);
+
+    float w=local*decay*tr.w;
+    if(w<=0.0001) continue;
+
+    vec2 velPx=uTrailVelocity[i];
+    vec2 velNdc=vec2(
+      velPx.x*2.0/uResolution.x,
+      velPx.y*2.0/uResolution.y
+    );
+
+    weightedVelNdc+=velNdc*w;
+
+    vec2 dir=dpx/(dist+.001);
+    vec2 tangent=vec2(-dir.y,dir.x);
+    float signCurl=dot(normalize(velPx+vec2(.001)),tangent);
+    weightedCurl+=tangent*signCurl*w;
+
+    memoryWeight+=w;
+    strongest=max(strongest,local*decay);
+  }
+
+  vec2 follow=vec2(0.0);
+  vec2 curl=vec2(0.0);
+
+  if(memoryWeight>0.0001){
+    vec2 avgVel=weightedVelNdc/memoryWeight;
+    float memoryGain=1.0-exp(-memoryWeight*.82);
+    follow=avgVel*uHoverTrail*memoryGain;
+    curl=(weightedCurl/memoryWeight)*uHoverCurl*memoryGain;
+  }
+
+  vec2 curDir=currentDiffPx/(currentDist+.001);
+  vec2 repel=curDir*uHoverPush*currentHover*currentHover;
+
+  float depthGain=clamp(.74+(p.z/uCameraZ)*.70,.52,1.34);
+  ndc+=(follow+curl+repel)*depthGain;
+
+  float hover=max(currentHover*.35,strongest);
+
+  ndc.x+=.010;
+  ndc.y-=.010;
+
+  gl_Position=vec4(
+    ndc,
+    clamp((viewZ-1.0)/18.0,0.0,1.0)*2.0-1.0,
+    1.0
+  );
+
+  // 원근감은 유지하되 얇은 구조가 더 자연스럽게 보이도록 약간 절제
+  float persp=clamp(uCameraZ/viewZ,.68,1.68);
+
+  float sprite=
+    aSize*
+    (aHot>.5?10.8:6.35)*
+    uDpr*
+    persp*
+    uSpriteScale*
+    (1.0+hover*.10);
+
+  gl_PointSize=max(1.0,sprite);
+
+  vColor=aColor;
+  vAlpha=aAlpha;
+  vSeed=aSeed;
+  vHot=aHot;
+  vHover=hover;
+}`);
+
+
+// PASS 1 — 별 본체.
+// 일반 alpha blending과 함께 사용하므로 RGB가 흰색으로 누적되지 않는다.
+const fsBody=shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+
+in vec3 vColor;
+in float vAlpha;
+in float vSeed;
+in float vHot;
+in float vHover;
+in float vFlowFade;
+
+uniform float uTime;
+uniform float uHoverGlow;
+
+out vec4 outColor;
+
+void main(){
+  vec2 q=gl_PointCoord-.5;
+  float r=length(q);
+  if(r>.5) discard;
+
+  float core=exp(-r*r*145.0);
+  float body=exp(-r*r*34.0);
+  float edge=exp(-r*r*12.0);
+
+  float tw=.84+.16*sin(
+    uTime*(.92+fract(vSeed*17.0)*1.20)+vSeed*39.0
+  );
+
+  // 색 보존이 핵심.
+  // 중심만 20~30% 정도 백색으로 가고 외곽은 vColor를 그대로 유지한다.
+  float whiteCore=clamp(core*.17+vHot*.045,0.0,.24);
+  vec3 col=mix(vColor,vec3(1.0),whiteCore);
+
+  // 색이 너무 회색으로 보이지 않도록 작은 별에서 원래 색을 아주 조금 강화.
+  float chromaBoost=.14*(1.0-core);
+  vec3 avg=vec3((col.r+col.g+col.b)/3.0);
+  col=mix(col,avg+(col-avg)*1.42,chromaBoost);
+
+  float a=(core*.84+body*.66+edge*.12)*vAlpha*tw;
+  a*=vFlowFade;
+  a*=1.0+vHover*uHoverGlow*.45;
+
+  if(a<.008) discard;
+
+  outColor=vec4(col,a);
+}`);
+
+
+// PASS 2 — glow / flare.
+// additive blending은 여기에서만 사용한다.
+const fsGlow=shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+
+in vec3 vColor;
+in float vAlpha;
+in float vSeed;
+in float vHot;
+in float vHover;
+in float vFlowFade;
+
+uniform float uTime;
+uniform float uHoverGlow;
+
+out vec4 outColor;
+
+void main(){
+  vec2 q=gl_PointCoord-.5;
+  float r=length(q);
+  if(r>.5) discard;
+
+  float halo=exp(-r*r*8.2);
+  float nearGlow=exp(-r*r*24.0);
+
+  float flareX=
+    exp(-abs(q.y)*25.0)*
+    exp(-abs(q.x)*4.8);
+
+  float flareY=
+    exp(-abs(q.x)*25.0)*
+    exp(-abs(q.y)*4.8);
+
+  float tw=.86+.14*sin(
+    uTime*(.84+fract(vSeed*13.0)*1.05)+vSeed*31.0
+  );
+
+  float flare=(flareX+flareY)*vHot*.25;
+
+  // halo도 완전한 흰색이 아니라 원래 별의 색을 유지한다.
+  vec3 glowColor=mix(vColor,vec3(1.0),.03+vHot*.07);
+
+  float a=
+    (halo*.050+
+     nearGlow*.070+
+     flare*.19)*
+    vAlpha*
+    tw;
+
+  a*=vFlowFade;
+  a*=1.0+vHover*uHoverGlow*.35;
+
+  if(a<.0025) discard;
+
+  outColor=vec4(glowColor,a);
+}`);
+
+function makeProgram(fragmentShader){
+  const p=gl.createProgram();
+  gl.attachShader(p,vs);
+  gl.attachShader(p,fragmentShader);
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){
+    throw new Error(gl.getProgramInfoLog(p));
+  }
+  return p;
+}
+
+const bodyProg=makeProgram(fsBody);
+const glowProg=makeProgram(fsGlow);
+
+const UNIFORM_NAMES=[
+  'uResolution','uDpr','uTime','uYaw','uPitch','uPointer',
+  'uPointerVelocity','uPointerActive','uHoverRadius','uHoverPush',
+  'uHoverCurl','uHoverTrail','uTrailCount','uTrailLife',
+  'uHoverGlow','uCameraZ','uFocal','uSpriteScale'
+];
+
+function uniformSet(program){
+  const u={};
+  for(const n of UNIFORM_NAMES){
+    u[n]=gl.getUniformLocation(program,n);
+  }
+  u.uTrailPosAge=gl.getUniformLocation(program,'uTrailPosAge[0]');
+  u.uTrailVelocity=gl.getUniformLocation(program,'uTrailVelocity[0]');
+  return u;
+}
+
+const BODY_U=uniformSet(bodyProg);
+const GLOW_U=uniformSet(glowProg);
+
+
+// ---------------------------------------------------------------------------
+// Dedicated backdrop star layer
+// 메인 은하와 완전히 분리된 screen-space 배경별.
+// worldScale / yaw / pitch / 6자 흐름의 영향을 받지 않는다.
+// ---------------------------------------------------------------------------
+const bgVS=shader(gl.VERTEX_SHADER,`#version 300 es
+precision highp float;
+
+layout(location=0) in vec3 aPos;   // xy: NDC, z: depth factor
+layout(location=1) in vec3 aColor;
+layout(location=2) in float aSize;
+layout(location=3) in float aAlpha;
+layout(location=4) in float aSeed;
+
+uniform float uTime;
+uniform float uDpr;
+uniform vec2 uPointer;
+
+out vec3 vColor;
+out float vAlpha;
+out float vSeed;
+
+void main(){
+  float depth=clamp(aPos.z,0.0,1.0);
+
+  // 먼 배경은 메인 은하처럼 회전하지 않고 아주 미세한 parallax만 가진다.
+  vec2 parallax=uPointer*vec2(.0034,.0026)*(0.30+depth*.32);
+  vec2 p=aPos.xy+parallax;
+
+  gl_Position=vec4(p,0.98,1.0);
+
+  // 화면에서 실제로 읽히는 1~3px 전후의 별 크기
+  float sizePulse=1.0+.035*sin(uTime*.42+aSeed*23.0);
+  gl_PointSize=max(1.0,aSize*uDpr*sizePulse*(.92+depth*.10));
+
+  vColor=aColor;
+  vAlpha=aAlpha;
+  vSeed=aSeed;
+}`);
+
+const bgFS=shader(gl.FRAGMENT_SHADER,`#version 300 es
+precision highp float;
+
+in vec3 vColor;
+in float vAlpha;
+in float vSeed;
+
+uniform float uTime;
+
+out vec4 outColor;
+
+void main(){
+  vec2 q=gl_PointCoord-.5;
+  float r=length(q);
+  if(r>.5) discard;
+
+  float core=exp(-r*r*92.0);
+  float body=exp(-r*r*23.0);
+  float halo=exp(-r*r*6.8);
+
+  // 거의 정적인 느낌. 반짝임은 아주 약하게만.
+  float tw=.90+.10*sin(uTime*(.24+fract(vSeed*11.0)*.20)+vSeed*31.0);
+
+  float a=(core*.98+body*.52+halo*.14)*vAlpha*tw;
+  if(a<.0012) discard;
+
+  // 중심만 아주 살짝 흰색으로, 외곽 색은 유지
+  vec3 col=mix(vColor,vec3(1.0),core*.045);
+
+  // 배경 별의 파랑/금색/보라/청록이 흰색으로 뭉개지지 않도록
+  // 채도를 아주 조금만 올린다.
+  float bgAvg=(col.r+col.g+col.b)/3.0;
+  vec3 bgGray=vec3(bgAvg);
+  col=mix(col,bgGray+(col-bgGray)*1.22,.42);
+
+  outColor=vec4(col,a);
+}`);
+
+const bgProg=gl.createProgram();
+gl.attachShader(bgProg,bgVS);
+gl.attachShader(bgProg,bgFS);
+gl.linkProgram(bgProg);
+if(!gl.getProgramParameter(bgProg,gl.LINK_STATUS)){
+  throw new Error(gl.getProgramInfoLog(bgProg));
+}
+
+const BG_U={
+  uTime:gl.getUniformLocation(bgProg,'uTime'),
+  uDpr:gl.getUniformLocation(bgProg,'uDpr'),
+  uPointer:gl.getUniformLocation(bgProg,'uPointer')
+};
+
+function generateBackdropStars(){
+  if(bgVao) gl.deleteVertexArray(bgVao);
+  bgBuffers.forEach(b=>gl.deleteBuffer(b));
+  bgBuffers=[];
+
+  const n=mobile?300:520;
+  const P=[],C=[],S=[],A=[],SD=[];
+
+  // 별도 seed로 메인 은하의 랜덤 배치를 바꾸지 않는다.
+  let bgSeed=0xB6A57A;
+  function brnd(){
+    bgSeed|=0;
+    bgSeed=(bgSeed+0x6D2B79F5)|0;
+    let t=bgSeed;
+    t=Math.imul(t^(t>>>15),1|t);
+    t^=t+Math.imul(t^(t>>>7),61|t);
+    return ((t^(t>>>14))>>>0)/4294967296;
+  }
+  const brand=(a=0,b=1)=>a+brnd()*(b-a);
+
+  const BG_COLORS=[
+    [1.00,1.00,1.00],   // white
+    [.82,.89,.96],       // cool silver
+    [.38,.70,1.00],      // vivid blue
+    [.23,.49,.93],       // deeper blue
+    [1.00,.72,.30],      // warm gold
+    [1.00,.86,.52],      // warm ivory
+    [.72,.45,.95],       // violet
+    [.30,.86,.80]        // teal
+  ];
+
+  for(let i=0;i<n;i++){
+    // NDC 좌표를 직접 사용하므로 항상 viewport 안에 존재한다.
+    let x=brand(-1.03,1.03);
+    let y=brand(-1.03,1.03);
+
+    // 중앙에도 배경 별이 존재하도록 비우는 비율을 크게 줄인다.
+    // 메인 은하 뒤에서도 독립적인 먼 별층이 읽히게 한다.
+    if(Math.abs(x)<.31 && Math.abs(y)<.24 && brnd()<.18){
+      i--;
+      continue;
+    }
+
+    const depth=brand(.05,.95);
+
+    // 크기 등급을 먼저 정해서 큰 별의 색 분포에도 반영한다.
+    const sp=brnd();
+
+    let ci=0;
+    const cp=brnd();
+
+    // 배경에서도 색이 실제로 보이도록 흰색 비율을 낮추고
+    // 파랑/금색/보라/청록 비율을 올린다.
+    if(cp<.42) ci=0;          // 42% white
+    else if(cp<.58) ci=1;     // 16% silver
+    else if(cp<.72) ci=2;     // 14% vivid blue
+    else if(cp<.80) ci=3;     // 8% deep blue
+    else if(cp<.89) ci=4;     // 9% gold
+    else if(cp<.94) ci=5;     // 5% ivory
+    else if(cp<.975) ci=6;    // 3.5% violet
+    else ci=7;                // 2.5% teal
+
+    // 중간/큰 별은 백색보다 색 별이 더 잘 섞이게 한다.
+    if(sp>=.72 && ci==0 && brnd()<.48){
+      const alt=brnd();
+      if(alt<.36) ci=2;
+      else if(alt<.58) ci=3;
+      else if(alt<.80) ci=4;
+      else if(alt<.91) ci=5;
+      else if(alt<.96) ci=6;
+      else ci=7;
+    }
+
+    const c=BG_COLORS[ci];
+
+    // 배경 별 크기는 이전 2배 확대 버전을 유지.
+    let sz;
+    if(sp<.72) sz=brand(3.50,5.10);
+    else if(sp<.95) sz=brand(5.10,7.80);
+    else sz=brand(7.80,11.60);
+
+    // 크기가 커진 만큼 밝기는 과도하게 올리지 않고 기존 분위기를 유지한다.
+    let alpha;
+    if(sp<.72) alpha=brand(.13,.28);
+    else if(sp<.95) alpha=brand(.23,.43);
+    else alpha=brand(.35,.58);
+
+    P.push(x,y,depth);
+    C.push(c[0],c[1],c[2]);
+    S.push(sz);
+    A.push(alpha);
+    SD.push(brnd());
+  }
+
+  bgCount=S.length;
+
+  const pArr=new Float32Array(P);
+  const cArr=new Float32Array(C);
+  const sArr=new Float32Array(S);
+  const aArr=new Float32Array(A);
+  const sdArr=new Float32Array(SD);
+
+  bgVao=gl.createVertexArray();
+  gl.bindVertexArray(bgVao);
+
+  function bgAttr(loc,data,sizeN){
+    const b=gl.createBuffer();
+    bgBuffers.push(b);
+    gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc,sizeN,gl.FLOAT,false,0,0);
+  }
+
+  bgAttr(0,pArr,3);
+  bgAttr(1,cArr,3);
+  bgAttr(2,sArr,1);
+  bgAttr(3,aArr,1);
+  bgAttr(4,sdArr,1);
+
+  gl.bindVertexArray(null);
+}
+
+function uploadGeometry(){
+  if(vao) gl.deleteVertexArray(vao); buffers.forEach(b=>gl.deleteBuffer(b)); buffers=[];
+  vao=gl.createVertexArray(); gl.bindVertexArray(vao);
+  function attr(loc,data,sizeN){const b=gl.createBuffer();buffers.push(b);gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,sizeN,gl.FLOAT,false,0,0);}
+  attr(0,pos,3);attr(1,color,3);attr(2,size,1);attr(3,alpha,1);attr(4,seedAttr,1);attr(5,hot,1);attr(6,flowAttr,4);
+  gl.bindVertexArray(null);
+}
+
+const state={
+  drag:false,lastX:0,lastY:0,
+  yaw:0,pitch:0,vyaw:0,vpitch:0,
+  px:0,py:0,spx:0,spy:0,
+  prevSPX:0,prevSPY:0,
+  pointerInside:false,
+  hoverLastX:0,hoverLastY:0,hoverHasLast:false,
+  hoverVX:0,hoverVY:0,shoverVX:0,shoverVY:0,
+  trail:[], lastTrailTime:0,
+  trailAnchorX:0,trailAnchorY:0,trailPrimed:false
+};
+
+canvas.addEventListener('pointerenter',e=>{
+  state.pointerInside=true;
+  state.hoverLastX=e.clientX; state.hoverLastY=e.clientY; state.hoverHasLast=true;
+  state.px=(e.clientX/W)*2-1; state.py=1-(e.clientY/H)*2;
+  state.spx=state.px; state.spy=state.py;
+  state.prevSPX=state.spx; state.prevSPY=state.spy;
+  state.trailAnchorX=state.spx; state.trailAnchorY=state.spy; state.trailPrimed=true;
+});
+
+canvas.addEventListener('pointerdown',e=>{
+  state.drag=true; state.pointerInside=true;
+  state.lastX=e.clientX; state.lastY=e.clientY;
+  state.hoverLastX=e.clientX; state.hoverLastY=e.clientY; state.hoverHasLast=true;
+  state.trail.length=0;
+  state.trailAnchorX=state.spx; state.trailAnchorY=state.spy; state.trailPrimed=true;
+  canvas.classList.add('dragging');
+  canvas.setPointerCapture?.(e.pointerId);
+});
+
+canvas.addEventListener('pointermove',e=>{
+  state.pointerInside=true;
+  state.px=(e.clientX/W)*2-1;
+  state.py=1-(e.clientY/H)*2;
+
+  if(state.hoverHasLast){
+    const hdx=e.clientX-state.hoverLastX;
+    const hdy=-(e.clientY-state.hoverLastY); // WebGL NDC는 위쪽이 +
+    // event 기반 속도는 참고만 하고, 실제 반응은 frame 기반 smoothed velocity를 사용한다.
+    state.hoverVX=state.hoverVX*.65+hdx*.35;
+    state.hoverVY=state.hoverVY*.65+hdy*.35;
+  }
+  state.hoverLastX=e.clientX;
+  state.hoverLastY=e.clientY;
+  state.hoverHasLast=true;
+
+  if(!state.drag)return;
+  const dx=e.clientX-state.lastX,dy=e.clientY-state.lastY;
+  state.lastX=e.clientX; state.lastY=e.clientY;
+  state.vyaw=dx*CONFIG.dragRotateY;
+  state.vpitch=dy*CONFIG.dragRotateX;
+  state.yaw=wrapAngle(state.yaw+state.vyaw);
+  state.pitch=wrapAngle(state.pitch+state.vpitch);
+});
+
+function endDrag(e){
+  state.drag=false;
+  canvas.classList.remove('dragging');
+  try{canvas.releasePointerCapture?.(e.pointerId)}catch{}
+}
+canvas.addEventListener('pointerup',endDrag);
+canvas.addEventListener('pointercancel',endDrag);
+canvas.addEventListener('pointerleave',e=>{
+  state.pointerInside=false;
+  state.hoverHasLast=false;
+  state.trailPrimed=false;
+  state.hoverVX=state.hoverVY=0;
+  if(state.drag)endDrag(e);
+});
+canvas.addEventListener('dblclick',()=>{state.yaw=0;state.pitch=0;state.vyaw=0;state.vpitch=0;});
+
+let start=performance.now(),last=start;
+function resize(){W=innerWidth;H=innerHeight;mobile=W<700||H>W*1.25;DPR=Math.min(devicePixelRatio||1,CONFIG.maxDpr);canvas.width=Math.max(1,Math.round(W*DPR));canvas.height=Math.max(1,Math.round(H*DPR));canvas.style.width=W+'px';canvas.style.height=H+'px';gl.viewport(0,0,canvas.width,canvas.height);generateParticles();generateBackdropStars();}
+addEventListener('resize',resize,{passive:true});
+
+function frame(now){
+  const dt=Math.min(32,now-last);last=now;const t=(now-start)/1000,dt60=dt/16.667;
+  if(!state.drag){
+    // 자동 회전 없음. 사용자가 드래그했을 때 남은 관성만 잠깐 적용한다.
+    state.yaw=wrapAngle(state.yaw+state.vyaw*dt60);
+    state.pitch=wrapAngle(state.pitch+state.vpitch*dt60);
+    state.vyaw*=Math.pow(CONFIG.inertia,dt60);
+    state.vpitch*=Math.pow(CONFIG.inertia,dt60);
+  }
+  // 포인터 위치 자체를 한 번 더 부드럽게 따라가게 한다.
+  const pointerEase=1.0-Math.pow(.84,dt60);
+  state.spx+=(state.px-state.spx)*pointerEase;
+  state.spy+=(state.py-state.spy)*pointerEase;
+
+  // smoothed pointer의 프레임 간 이동량으로 속도를 계산하면
+  // 좌우로 여러 번 흔들 때도 event 간 계단 현상이 줄어든다.
+  const frameVX=(state.spx-state.prevSPX)*(W*0.5);
+  const frameVY=(state.spy-state.prevSPY)*(H*0.5);
+  state.prevSPX=state.spx;
+  state.prevSPY=state.spy;
+
+  const velEase=1.0-Math.pow(.76,dt60);
+  state.shoverVX+=(frameVX-state.shoverVX)*velEase;
+  state.shoverVY+=(frameVY-state.shoverVY)*velEase;
+
+  // 최근 이동 경로를 frame 기준으로 촘촘히 보간 저장한다.
+  const nowSec=now/1000;
+  if(state.pointerInside && !state.drag){
+    if(!state.trailPrimed){
+      state.trailAnchorX=state.spx;
+      state.trailAnchorY=state.spy;
+      state.trailPrimed=true;
+    }
+
+    const dxPx=(state.spx-state.trailAnchorX)*(W*0.5);
+    const dyPx=(state.spy-state.trailAnchorY)*(H*0.5);
+    const distPx=Math.hypot(dxPx,dyPx);
+    const speed=Math.hypot(state.shoverVX,state.shoverVY);
+    const stepPx=9.0;
+
+    if(speed>.18 && distPx>stepPx){
+      const steps=Math.min(4, Math.max(1, Math.floor(distPx/stepPx)));
+      for(let s=1;s<=steps;s++){
+        const k=s/steps;
+        const ix=state.trailAnchorX+(state.spx-state.trailAnchorX)*k;
+        const iy=state.trailAnchorY+(state.spy-state.trailAnchorY)*k;
+        state.trail.unshift({
+          x:ix, y:iy,
+          vx:state.shoverVX, vy:state.shoverVY,
+          born:nowSec-(steps-s)*0.008,
+          strength:clamp(.22+speed/19, .22, 1.05)
+        });
+      }
+      if(state.trail.length>CONFIG.trailSamples) state.trail.length=CONFIG.trailSamples;
+      state.trailAnchorX=state.spx;
+      state.trailAnchorY=state.spy;
+    }
+  }
+
+  state.trail=state.trail.filter(p=>nowSec-p.born<CONFIG.trailLife);
+  const trailPosAge=new Float32Array(CONFIG.trailSamples*4);
+  const trailVelocity=new Float32Array(CONFIG.trailSamples*2);
+  const trailCount=Math.min(state.trail.length,CONFIG.trailSamples);
+  for(let i=0;i<trailCount;i++){
+    const p=state.trail[i];
+    const age=nowSec-p.born;
+    trailPosAge[i*4]=p.x;
+    trailPosAge[i*4+1]=p.y;
+    trailPosAge[i*4+2]=age;
+    trailPosAge[i*4+3]=p.strength;
+    trailVelocity[i*2]=p.vx;
+    trailVelocity[i*2+1]=p.vy;
+  }
+
+  const hoverYaw=state.drag?0:state.spx*CONFIG.hoverTilt;
+  const hoverPitch=state.drag?0:-state.spy*CONFIG.hoverTilt*.7;
+  const localHoverActive=(state.pointerInside&&!state.drag)?1:0;
+
+  gl.clearColor(0,0,0,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.disable(gl.DEPTH_TEST);
+  gl.depthMask(false);
+
+  // BACKDROP PASS: 메인 은하와 독립된 실제 배경 별
+  gl.useProgram(bgProg);
+  gl.bindVertexArray(bgVao);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.uniform1f(BG_U.uTime,t);
+  gl.uniform1f(BG_U.uDpr,DPR);
+  gl.uniform2f(BG_U.uPointer,state.spx,state.spy);
+  gl.drawArrays(gl.POINTS,0,bgCount);
+
+  // MAIN GALAXY PASSES
+  gl.bindVertexArray(vao);
+
+  function setPassUniforms(U,spriteScale){
+    gl.uniform2f(U.uResolution,W,H);
+    gl.uniform1f(U.uDpr,DPR);
+    gl.uniform1f(U.uTime,t);
+    gl.uniform1f(U.uYaw,state.yaw+hoverYaw);
+    gl.uniform1f(U.uPitch,state.pitch+hoverPitch);
+    gl.uniform2f(U.uPointer,state.spx,state.spy);
+    gl.uniform2f(U.uPointerVelocity,state.shoverVX,state.shoverVY);
+    gl.uniform1f(U.uPointerActive,localHoverActive);
+    gl.uniform1f(U.uHoverRadius,CONFIG.hoverInteractionRadius);
+    gl.uniform1f(U.uHoverPush,CONFIG.hoverPush);
+    gl.uniform1f(U.uHoverCurl,CONFIG.hoverCurl);
+    gl.uniform1f(U.uHoverTrail,CONFIG.hoverTrail);
+    gl.uniform1i(U.uTrailCount,trailCount);
+    gl.uniform1f(U.uTrailLife,CONFIG.trailLife);
+    gl.uniform4fv(U.uTrailPosAge,trailPosAge);
+    gl.uniform2fv(U.uTrailVelocity,trailVelocity);
+    gl.uniform1f(U.uHoverGlow,CONFIG.hoverGlow);
+    gl.uniform1f(U.uCameraZ,CONFIG.cameraZ);
+    gl.uniform1f(U.uFocal,CONFIG.focal);
+    gl.uniform1f(U.uSpriteScale,spriteScale);
+  }
+
+  // PASS 1: 실제 별 본체 — 색 보존
+  gl.useProgram(bodyProg);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  setPassUniforms(BODY_U,1.04);
+  gl.drawArrays(gl.POINTS,0,count);
+
+  // PASS 2: 빛 번짐/십자 flare — additive는 발광에만 사용
+  gl.useProgram(glowProg);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  setPassUniforms(GLOW_U,1.82);
+  gl.drawArrays(gl.POINTS,0,count);
+
+  gl.bindVertexArray(null);
+  requestAnimationFrame(frame);
+}
+
+if(matchMedia('(prefers-reduced-motion: reduce)').matches){
+  CONFIG.idleYawSpeed=0;
+  CONFIG.hoverTilt=.018;
+  CONFIG.hoverPush*=.35;
+  CONFIG.hoverCurl*=.30;
+  CONFIG.hoverTrail*=.45;
+  CONFIG.trailLife*=.72;
+}
+resize();requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
