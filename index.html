@@ -12,30 +12,18 @@
   #astra.dragging{cursor:grabbing}
   .grain{position:fixed;inset:-50%;pointer-events:none;opacity:.024;mix-blend-mode:screen;
     background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.55'/%3E%3C/svg%3E");transform:rotate(8deg)}
-  .astra-title{
-    position:fixed;
-    top:calc(16px + env(safe-area-inset-top, 0px));
-    right:calc(20px + env(safe-area-inset-right, 0px));
-    z-index:1;
-    margin:0;
-    color:#fff;
-    font:600 1rem/1.4 system-ui,sans-serif;
-    text-shadow:0 1px 4px #000;
-    pointer-events:none;
-  }
 </style>
 </head>
 <body>
 <canvas id="astra" aria-hidden="true"></canvas>
 <div class="grain" aria-hidden="true"></div>
-<h1 class="astra-title">아스트라</h1>
 <script>
 (() => {
 'use strict';
 
 const canvas=document.getElementById('astra');
 const gl=canvas.getContext('webgl2',{alpha:false,antialias:true,depth:true,premultipliedAlpha:false,powerPreference:'high-performance'});
-if(!gl){ canvas.outerHTML='<div style="color:white;padding:24px;font-family:sans-serif">WebGL2가 필요한 데모입니다.</div>'; return; }
+if(!gl){ document.body.innerHTML='<div style="color:white;padding:24px;font-family:sans-serif">WebGL2가 필요한 데모입니다.</div>'; return; }
 
 const CONFIG={
   rotation:-0.105,
